@@ -1,0 +1,145 @@
+#!/bin/bash
+#
+# guest-init.sh - PID 1 of the test VM. The root file system is the host's
+# /, read-only over 9p; /mnt/out is a writable 9p share for the results.
+# Kernel command line:
+#
+#   ucsimod=PATH   ucsi_mock.ko built for the running kernel
+#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C)
+#
+# Suspend is `echo freeze > /sys/power/state` with pm_test=devices: the
+# freezer and the devices' .suspend/.resume run for real, then the
+# system waits 3 s instead of entering s2idle. (A real s2idle entry with
+# rtcwake -m freeze never woke up in QEMU 11.1.2.)
+#
+# Every scenario loads ucsi_mock afresh, so a stuck EVENT_PENDING does not
+# leak into the next one. The suspending shell runs SCHED_FIFO: the
+# per-CPU kworker that would run a queued connector change on the old
+# kernel cannot preempt it, so a change queued in .suspend is still
+# pending when ucsi_suspend() runs, every time.
+#
+#   0  baseline: psu, suspend, none, hub
+#   A  a connector change (psu -> none) is queued in .suspend right before
+#      ucsi_suspend(); after resume, plug in the hub
+#   B  the change (psu -> none) is signalled after ucsi_suspend(), while
+#      the firmware is down; after resume, plug in the hub
+#   C  plug in the hub 0.3 s before suspend, so the ucsi_check_connection()
+#      partner task (1 s delay, on con->wq) is due while suspended
+#
+# PASS: no firmware access while suspended, EVENT_PENDING clear at the
+# end, and the hub registered as partner with data role host.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+for d in /tmp /run /var/tmp /var/run /var/log; do
+	mount -t tmpfs tmpfs "$d" 2>/dev/null
+done
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t tmpfs tmpfs /mnt && mkdir /mnt/out
+mount -t 9p -o trans=virtio,version=9p2000.L,cache=none out /mnt/out
+
+out=/mnt/out
+scen=0,A,B,C
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	ucsimod=*) mod=${arg#ucsimod=} ;;
+	ucsiscen=*) scen=${arg#ucsiscen=} ;;
+	esac
+done
+
+D=/sys/kernel/debug/ucsi_mock
+P=/sys/module/ucsi_mock/parameters
+log() { echo "guest-init: $*" > /dev/kmsg; echo "guest-init: $*"; }
+st() { sed -n "s/^$1=//p" $D/status; }
+role() { sed 's/.*\[\(.*\)\].*/\1/' /sys/class/typec/port0/data_role 2>/dev/null; }
+partner() { echo "$1" > $D/partner; }
+
+load() {
+	insmod "$mod" || return 1
+	for i in $(seq 50); do
+		[ -e /sys/class/typec/port0 ] && [ -e $D/status ] && return 0
+		sleep 0.1
+	done
+	log "port0 did not appear"
+	return 1
+}
+
+unload() {
+	rmmod ucsi_mock
+}
+
+do_suspend() {
+	chrt -f 50 sh -c 'echo freeze > /sys/power/state' ||
+		log "suspend failed ($?)"
+}
+
+# verdict SCENARIO: PASS/FAIL from the state now; NOVERDICT if not armed
+verdict() {
+	local s=$1 why= r
+	local down=$(st down_accesses) ev=$(st event_pending)
+	[ "$down" = 0 ] || why="$why down_accesses=$down(last cmd $(st last_down_cmd))"
+	[ "$ev" = 0 ] || why="$why event_pending=$ev"
+	if [ ! -e /sys/class/typec/port0-partner ]; then
+		why="$why no-port0-partner"
+	elif [ "$(role)" != host ]; then
+		why="$why data_role=$(role)"
+	fi
+	if [ -n "$armed_fail" ]; then
+		r="NOVERDICT ($armed_fail)"
+	elif [ -n "$why" ]; then
+		r="FAIL:$why"
+	else
+		r=PASS
+	fi
+	echo "RESULT $s $r | partner=$(st partner) role=$(role) notifies=$(st notifies) dropped=$(st notifies_dropped) conn_acks=$(st conn_acks) pending_before=$(st suspend_pending_before) pending_after=$(st suspend_pending_after)" |
+		tee -a $out/results > /dev/kmsg
+	cp $D/status $out/status.$s
+}
+
+log "kernel $(uname -r), scenarios $scen"
+echo devices > /sys/power/pm_test
+echo 3 > /sys/module/suspend/parameters/pm_test_delay
+: > $out/results
+
+for s in ${scen//,/ }; do
+	log "scenario $s"
+	armed_fail=
+	load || { echo "RESULT $s NOVERDICT (load failed)" >> $out/results; continue; }
+	case "$s" in
+	0)
+		partner psu; sleep 1
+		do_suspend; sleep 2
+		partner none; sleep 1
+		partner hub; sleep 2
+		;;
+	A)
+		partner psu; sleep 1
+		echo pending > $P/inject; echo none > $P/inject_partner
+		do_suspend; sleep 2
+		[ "$(st suspend_pending_before)" = 1 ] ||
+			armed_fail="con->work not pending before ucsi_suspend()"
+		partner hub; sleep 2
+		;;
+	B)
+		partner psu; sleep 1
+		echo late > $P/inject; echo none > $P/inject_partner
+		do_suspend; sleep 2
+		partner hub; sleep 2
+		;;
+	C)
+		partner hub; sleep 0.3
+		do_suspend; sleep 2
+		;;
+	esac
+	verdict "$s"
+	unload
+done
+
+log "done"
+dmesg > $out/dmesg
+sync
+poweroff -f

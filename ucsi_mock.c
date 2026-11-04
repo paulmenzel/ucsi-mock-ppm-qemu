@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ucsi_mock - a software UCSI 1.2 PPM with one connector, to test the
+ * UCSI core across system suspend without Type-C hardware.
+ *
+ * The glue mirrors ucsi_acpi: .suspend calls ucsi_suspend(), .resume
+ * calls ucsi_resume(), and notifications go through ucsi_notify_common().
+ * Between .suspend and .resume the "firmware" is down, like the ACPI EC
+ * after it is stopped: every PPM access fails with -EIO and is counted
+ * and logged.
+ *
+ * debugfs (/sys/kernel/debug/ucsi_mock/):
+ *   partner  write "none", "psu" or "hub": the partner changes, the PPM
+ *            sets Connect Change and raises a notification
+ *   status   read key=value lines, see mock_status_show()
+ *
+ * Module parameter inject= (one-shot, reset after use), applied in
+ * .suspend: "pending" changes the partner to inject_partner= and notifies
+ * before ucsi_suspend() (a connector change queued when suspend starts);
+ * "late" does the same after ucsi_suspend(), while the firmware is down
+ * (a notification during device suspend).
+ */
+
+#include <linux/debugfs.h>
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/sched.h>
+#include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+
+#include "ucsi.h"
+
+enum mock_partner { PARTNER_NONE, PARTNER_PSU, PARTNER_HUB };
+static const char * const partner_names[] = { "none", "psu", "hub" };
+
+static char inject[16] = "none";
+module_param_string(inject, inject, sizeof(inject), 0644);
+MODULE_PARM_DESC(inject, "none, pending or late (one-shot, applied in .suspend)");
+
+static char inject_partner[8] = "none";
+module_param_string(inject_partner, inject_partner, sizeof(inject_partner), 0644);
+MODULE_PARM_DESC(inject_partner, "partner set by inject: none, psu or hub");
+
+struct ucsi_mock {
+	struct ucsi *ucsi;
+	struct dentry *dir;
+	spinlock_t lock;		/* protects everything below */
+
+	u32 cci;			/* CCI of the last command */
+	u8 msg_in[16];
+	enum mock_partner partner;
+	u16 change;			/* unacknowledged connector change bits */
+	bool fw_down;
+
+	unsigned int cmds;
+	unsigned int down_accesses;
+	u64 last_down_cmd;
+	unsigned int notifies;
+	unsigned int notifies_dropped;	/* raised while EVENT_PENDING was set */
+	unsigned int conn_acks;
+	unsigned int status_reads;
+	int suspend_pending_before;	/* con->work pending before ucsi_suspend() */
+	int suspend_pending_after;
+};
+
+static struct platform_device *mock_pdev;
+
+static void set_bits(u8 *buf, unsigned int off, unsigned int len, u32 val)
+{
+	unsigned int i;
+
+	for (i = 0; i < len; i++)
+		if (val & BIT(i))
+			buf[(off + i) / 8] |= BIT((off + i) % 8);
+}
+
+/* GET_CONNECTOR_STATUS data, UCSI 1.2 layout */
+static void mock_fill_status(struct ucsi_mock *m, u8 *buf)
+{
+	memset(buf, 0, 16);
+	set_bits(buf, 0, 16, m->change);
+	switch (m->partner) {
+	case PARTNER_NONE:
+		break;
+	case PARTNER_PSU:
+		set_bits(buf, 16, 3, UCSI_CONSTAT_PWR_OPMODE_TYPEC3_0);
+		set_bits(buf, 19, 1, 1);			/* connected */
+		set_bits(buf, 20, 1, 0);			/* we are sink */
+		set_bits(buf, 29, 3, UCSI_CONSTAT_PARTNER_TYPE_DFP);
+		break;
+	case PARTNER_HUB:
+		set_bits(buf, 16, 3, UCSI_CONSTAT_PWR_OPMODE_DEFAULT);
+		set_bits(buf, 19, 1, 1);			/* connected */
+		set_bits(buf, 20, 1, 1);			/* we are source */
+		set_bits(buf, 21, 1, 1);			/* USB */
+		set_bits(buf, 29, 3, UCSI_CONSTAT_PARTNER_TYPE_UFP);
+		break;
+	}
+}
+
+/* Execute one command, called with m->lock held; returns the CCI. */
+static u32 mock_exec(struct ucsi_mock *m, u64 command)
+{
+	struct ucsi_capability cap = {};
+	u32 len = 0;
+
+	memset(m->msg_in, 0, sizeof(m->msg_in));
+
+	switch (UCSI_COMMAND(command)) {
+	case UCSI_PPM_RESET:
+		m->change = 0;
+		return UCSI_CCI_RESET_COMPLETE;
+	case UCSI_ACK_CC_CI:
+		if (command & UCSI_ACK_CONNECTOR_CHANGE) {
+			m->change = 0;
+			m->conn_acks++;
+		}
+		return UCSI_CCI_ACK_COMPLETE;
+	case UCSI_GET_CAPABILITY:
+		cap.attributes = UCSI_CAP_ATTR_TYPEC_CURRENT;
+		cap.num_connectors = 1;
+		cap.bc_version = 0x0120;
+		cap.pd_version = 0x0300;
+		cap.typec_version = 0x0200;
+		memcpy(m->msg_in, &cap, sizeof(cap));
+		len = sizeof(cap);
+		break;
+	case UCSI_GET_CONNECTOR_CAPABILITY:
+		/* DRP, USB 2, provider and consumer */
+		set_bits(m->msg_in, 2, 1, 1);
+		set_bits(m->msg_in, 5, 1, 1);
+		set_bits(m->msg_in, 8, 2, 3);
+		len = 4;
+		break;
+	case UCSI_GET_CONNECTOR_STATUS:
+		mock_fill_status(m, m->msg_in);
+		m->status_reads++;
+		len = 9;
+		break;
+	default:
+		/* SET_NOTIFICATION_ENABLE, GET_PDOS, ...: complete, no data */
+		break;
+	}
+
+	return UCSI_CCI_COMMAND_COMPLETE | UCSI_SET_CCI_LENGTH(len);
+}
+
+static bool mock_down(struct ucsi_mock *m, u64 command)
+{
+	struct work_struct *w;
+
+	m->cmds++;
+	if (!m->fw_down)
+		return false;
+
+	m->down_accesses++;
+	m->last_down_cmd = command;
+	w = current_work();
+	pr_warn("ucsi_mock: firmware access while suspended: command %#llx from %s (%ps)\n",
+		command, current->comm, w ? w->func : NULL);
+	return true;
+}
+
+static int mock_read_version(struct ucsi *ucsi, u16 *version)
+{
+	*version = UCSI_VERSION_1_2;
+	return 0;
+}
+
+static int mock_read_cci(struct ucsi *ucsi, u32 *cci)
+{
+	struct ucsi_mock *m = ucsi_get_drvdata(ucsi);
+
+	spin_lock(&m->lock);
+	*cci = m->cci;
+	spin_unlock(&m->lock);
+	return 0;
+}
+
+static int mock_read_message_in(struct ucsi *ucsi, void *val, size_t val_len)
+{
+	struct ucsi_mock *m = ucsi_get_drvdata(ucsi);
+
+	spin_lock(&m->lock);
+	memcpy(val, m->msg_in, min(val_len, sizeof(m->msg_in)));
+	spin_unlock(&m->lock);
+	return 0;
+}
+
+static int mock_async_control(struct ucsi *ucsi, u64 command)
+{
+	struct ucsi_mock *m = ucsi_get_drvdata(ucsi);
+	int ret = 0;
+
+	spin_lock(&m->lock);
+	if (mock_down(m, command))
+		ret = -EIO;
+	else
+		m->cci = mock_exec(m, command);
+	spin_unlock(&m->lock);
+	return ret;
+}
+
+static int mock_sync_control(struct ucsi *ucsi, u64 command, u32 *cci,
+			     void *data, size_t size, void *msg_out,
+			     size_t msg_out_size)
+{
+	struct ucsi_mock *m = ucsi_get_drvdata(ucsi);
+
+	spin_lock(&m->lock);
+	if (mock_down(m, command)) {
+		spin_unlock(&m->lock);
+		return -EIO;
+	}
+	m->cci = mock_exec(m, command);
+	if (cci)
+		*cci = m->cci;
+	if (data && (m->cci & UCSI_CCI_COMMAND_COMPLETE))
+		memcpy(data, m->msg_in, min(size, sizeof(m->msg_in)));
+	spin_unlock(&m->lock);
+	return 0;
+}
+
+static const struct ucsi_operations mock_ops = {
+	.read_version = mock_read_version,
+	.read_cci = mock_read_cci,
+	.poll_cci = mock_read_cci,
+	.read_message_in = mock_read_message_in,
+	.sync_control = mock_sync_control,
+	.async_control = mock_async_control,
+};
+
+/* The partner changes: set Connect Change and notify, like ucsi_acpi_notify(). */
+static void mock_set_partner(struct ucsi_mock *m, enum mock_partner p)
+{
+	bool dropped;
+
+	spin_lock(&m->lock);
+	m->partner = p;
+	m->change |= UCSI_CONSTAT_CONNECT_CHANGE;
+	m->notifies++;
+	dropped = test_bit(EVENT_PENDING, &m->ucsi->flags);
+	if (dropped)
+		m->notifies_dropped++;
+	spin_unlock(&m->lock);
+
+	pr_info("ucsi_mock: partner %s, notify%s\n", partner_names[p],
+		dropped ? " (EVENT_PENDING set, will be dropped)" : "");
+	/* CCI with Connector Change Indicator = 1 */
+	ucsi_notify_common(m->ucsi, 1 << 1);
+}
+
+static int parse_partner(const char *s)
+{
+	return sysfs_match_string(partner_names, s);
+}
+
+static ssize_t mock_partner_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	struct ucsi_mock *m = file_inode(file)->i_private;
+	char buf[8] = {};
+	int p;
+
+	if (copy_from_user(buf, ubuf, min(count, sizeof(buf) - 1)))
+		return -EFAULT;
+	p = parse_partner(buf);
+	if (p < 0)
+		return p;
+	mock_set_partner(m, p);
+	return count;
+}
+
+static const struct file_operations mock_partner_fops = {
+	.write = mock_partner_write,
+	.llseek = noop_llseek,
+};
+
+static int mock_status_show(struct seq_file *s, void *unused)
+{
+	struct ucsi_mock *m = s->private;
+	struct ucsi_connector *con = m->ucsi->connector;
+
+	spin_lock(&m->lock);
+	seq_printf(s, "partner=%s\n", partner_names[m->partner]);
+	seq_printf(s, "change=%#x\n", m->change);
+	seq_printf(s, "fw_down=%d\n", m->fw_down);
+	seq_printf(s, "event_pending=%d\n", test_bit(EVENT_PENDING, &m->ucsi->flags));
+	seq_printf(s, "work_pending=%d\n", con ? work_pending(&con->work) : -1);
+	seq_printf(s, "cmds=%u\n", m->cmds);
+	seq_printf(s, "down_accesses=%u\n", m->down_accesses);
+	seq_printf(s, "last_down_cmd=%#llx\n", m->last_down_cmd);
+	seq_printf(s, "notifies=%u\n", m->notifies);
+	seq_printf(s, "notifies_dropped=%u\n", m->notifies_dropped);
+	seq_printf(s, "conn_acks=%u\n", m->conn_acks);
+	seq_printf(s, "status_reads=%u\n", m->status_reads);
+	seq_printf(s, "suspend_pending_before=%d\n", m->suspend_pending_before);
+	seq_printf(s, "suspend_pending_after=%d\n", m->suspend_pending_after);
+	spin_unlock(&m->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mock_status);
+
+static int mock_inject_partner(void)
+{
+	int p = parse_partner(inject_partner);
+
+	return p < 0 ? PARTNER_NONE : p;
+}
+
+static int mock_suspend(struct device *dev)
+{
+	struct ucsi_mock *m = dev_get_drvdata(dev);
+	struct ucsi_connector *con = m->ucsi->connector;
+	bool pending = sysfs_streq(inject, "pending");
+	bool late = sysfs_streq(inject, "late");
+	int ret;
+
+	strscpy(inject, "none");
+
+	if (pending)
+		mock_set_partner(m, mock_inject_partner());
+	m->suspend_pending_before = con ? work_pending(&con->work) : -1;
+
+	ret = ucsi_suspend(m->ucsi);
+
+	m->suspend_pending_after = con ? work_pending(&con->work) : -1;
+	spin_lock(&m->lock);
+	m->fw_down = true;
+	spin_unlock(&m->lock);
+
+	if (late)
+		mock_set_partner(m, mock_inject_partner());
+
+	dev_info(dev, "suspend: inject=%s, con->work pending %d before / %d after ucsi_suspend(), EVENT_PENDING %d\n",
+		 pending ? "pending" : late ? "late" : "none",
+		 m->suspend_pending_before, m->suspend_pending_after,
+		 test_bit(EVENT_PENDING, &m->ucsi->flags));
+	return ret;
+}
+
+static int mock_resume(struct device *dev)
+{
+	struct ucsi_mock *m = dev_get_drvdata(dev);
+
+	spin_lock(&m->lock);
+	m->fw_down = false;
+	spin_unlock(&m->lock);
+	dev_info(dev, "resume: con->work pending %d, EVENT_PENDING %d\n",
+		 m->ucsi->connector ? work_pending(&m->ucsi->connector->work) : -1,
+		 test_bit(EVENT_PENDING, &m->ucsi->flags));
+	return ucsi_resume(m->ucsi);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mock_pm_ops, mock_suspend, mock_resume);
+
+static int mock_probe(struct platform_device *pdev)
+{
+	struct ucsi_mock *m;
+	int ret;
+
+	m = devm_kzalloc(&pdev->dev, sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return -ENOMEM;
+	spin_lock_init(&m->lock);
+	m->suspend_pending_before = m->suspend_pending_after = -1;
+
+	m->ucsi = ucsi_create(&pdev->dev, &mock_ops);
+	if (IS_ERR(m->ucsi))
+		return PTR_ERR(m->ucsi);
+	ucsi_set_drvdata(m->ucsi, m);
+	platform_set_drvdata(pdev, m);
+
+	ret = ucsi_register(m->ucsi);
+	if (ret) {
+		ucsi_destroy(m->ucsi);
+		return ret;
+	}
+
+	m->dir = debugfs_create_dir("ucsi_mock", NULL);
+	debugfs_create_file("partner", 0200, m->dir, m, &mock_partner_fops);
+	debugfs_create_file("status", 0400, m->dir, m, &mock_status_fops);
+	return 0;
+}
+
+static void mock_remove(struct platform_device *pdev)
+{
+	struct ucsi_mock *m = platform_get_drvdata(pdev);
+
+	debugfs_remove_recursive(m->dir);
+	ucsi_unregister(m->ucsi);
+	ucsi_destroy(m->ucsi);
+}
+
+static struct platform_driver mock_driver = {
+	.driver = {
+		.name = "ucsi_mock",
+		.pm = pm_sleep_ptr(&mock_pm_ops),
+	},
+	.probe = mock_probe,
+	.remove = mock_remove,
+};
+
+static int __init mock_init(void)
+{
+	int ret = platform_driver_register(&mock_driver);
+
+	if (ret)
+		return ret;
+	mock_pdev = platform_device_register_simple("ucsi_mock", -1, NULL, 0);
+	if (IS_ERR(mock_pdev)) {
+		platform_driver_unregister(&mock_driver);
+		return PTR_ERR(mock_pdev);
+	}
+	return 0;
+}
+module_init(mock_init);
+
+static void __exit mock_exit(void)
+{
+	platform_device_unregister(mock_pdev);
+	platform_driver_unregister(&mock_driver);
+}
+module_exit(mock_exit);
+
+MODULE_DESCRIPTION("Software UCSI PPM for suspend tests");
+MODULE_LICENSE("GPL");
