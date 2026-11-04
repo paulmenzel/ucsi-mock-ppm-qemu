@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # build.sh - build test kernels with ucsi_mock.ko for run.sh
 #

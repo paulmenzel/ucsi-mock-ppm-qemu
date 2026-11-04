@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # guest-init.sh - PID 1 of the test VM. The root file system is the host's
 # /, read-only over 9p; /mnt/out is a writable 9p share for the results.

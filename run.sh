@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # run.sh - test the UCSI core across system suspend with a mock PPM
 # (ucsi_mock.c) in a QEMU VM; see guest-init.sh for the scenarios.
