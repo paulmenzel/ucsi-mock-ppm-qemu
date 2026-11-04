@@ -1,0 +1,71 @@
+# ucsi-mock-ppm-qemu
+
+Test the Linux USB Type-C UCSI core across system suspend, without Type-C hardware.
+
+`ucsi_mock.c` is a software UCSI 1.2 PPM with one connector. Its glue is wired like `ucsi_acpi`: `.suspend` calls `ucsi_suspend()`, `.resume` calls `ucsi_resume()`, and notifications go through `ucsi_notify_common()`. Between `.suspend` and `.resume` its "firmware" is down, like a stopped ACPI EC: every PPM access fails with `-EIO` and is logged. The test kernel boots in QEMU, and the guest suspends with `pm_test=devices`, so the freezer and the device callbacks run for real.
+
+## Requirements
+
+- A Linux git tree, and what it needs to build an x86_64 kernel
+- QEMU with the `virtio-9p-pci` property `x-pcie-pm-no-soft-reset` (11.1.2 works, 7.2 does not have it), and KVM
+- On the host: bash, kmod (`insmod`, `rmmod`), util-linux (`chrt`) and coreutils. The guest uses the host's `/` as its read-only root file system over 9p, so `guest-init.sh` runs with the host's tools.
+
+## Usage
+
+Build the kernel to test, and optionally a second one with a candidate fix applied:
+
+    ./build.sh ~/src/linux BASE [FIX]
+
+This writes `out/base.tar.zst` (and `out/fix.tar.zst`), made with `make tarzst-pkg`, with `ucsi_mock.ko` built in-tree. `WORKDIR` (default `${TMPDIR:-/tmp}`) holds the sources and objects, about 3 GB. A tmpfs like `/dev/shm` makes the build faster. `OUT` and `JOBS` set the output directory and the number of make jobs.
+
+Run the scenarios:
+
+    ./run.sh out/base.tar.zst [OUTDIR] [-- extra kernel parameters]
+
+`QEMU`, `SCEN` (default `0,A,B,C,D`), `SMP` and `TIMEOUT` can be set in the environment. Each scenario prints one `RESULT` line. The exit status is 0 if all pass, 1 if any fails, and 2 otherwise. `OUTDIR` keeps the serial console log, `dmesg`, and the mock's state after each scenario (`status.<scenario>`).
+
+## Scenarios
+
+| | What happens |
+|-|-|
+| 0 | Baseline: power supply, suspend, unplug, hub |
+| A | A connector change is queued in `.suspend` right before `ucsi_suspend()`. After resume, the hub is plugged in |
+| B | A connector change is signalled after `ucsi_suspend()`, while the firmware is down. After resume, the hub is plugged in |
+| C | The hub is plugged in 0.3 s before suspend, so the `ucsi_check_connection()` partner task (1 s delay) is due while suspended |
+| D | The first 20 GET_CAPABILITY commands report zero connectors, so `ucsi_init_work()` retries. The system suspends during the retries. After resume, `port0` must appear |
+
+A scenario passes if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`.
+
+On Linux 05441d697f7f9 (v7.4-rc1-132), 0 passes and A to D fail:
+
+    RESULT 0 PASS
+    RESULT A FAIL: event_pending=1 no-port0-partner
+    RESULT B FAIL: down_accesses=1(last cmd 0x10012)
+    RESULT C FAIL: down_accesses=1(last cmd 0x10012)
+    RESULT D FAIL: no-port0(init_retries=1,init_pending=0,cap_fails=1)
+
+- A: `ucsi_suspend()` cancels the pending connector work (since 7c4a234bd31a, "usb: typec: ucsi: cancel pending work on system suspend"). `EVENT_PENDING` stays set, so every later connector change is dropped.
+- B, C: connector work or `ucsi_poll_worker()` runs after `ucsi_suspend()` and accesses the firmware.
+- D: `ucsi_suspend()` cancels the init work, and `ucsi_resume()` does not requeue it while `ucsi->connector` is NULL.
+
+## Mock interface
+
+debugfs, `/sys/kernel/debug/ucsi_mock/`:
+
+- `partner`: write `none`, `psu` or `hub`. The partner changes, and the PPM sets Connect Change and notifies.
+- `status`: the mock's state as `key=value` lines.
+
+Module parameters:
+
+- `inject=pending|late` (one-shot, applied in `.suspend`): change the partner to `inject_partner=` and notify, before (`pending`) or after (`late`) `ucsi_suspend()`.
+- `cap_fail=N`: the first N GET_CAPABILITY commands report zero connectors.
+
+## Pitfalls
+
+- Without No_Soft_Reset, `virtio_pci_suspend()` resets the virtio-9p devices. virtio-9p has no `.restore`, and QEMU's device reset drops all fids, so the 9p root hangs after resume. Hence the PCIe root ports with `x-pcie-pm-no-soft-reset=on`.
+- A real s2idle entry (`rtcwake -m freeze`) never woke up in QEMU 11.1.2, so the guest uses `pm_test=devices`.
+- The suspending shell runs `SCHED_FIFO`, so the per-CPU kworker cannot run work queued in `.suspend` before `ucsi_suspend()` runs.
+
+## License
+
+The scripts are licensed under the GNU General Public License, version 3 or later (`GPL-3.0-or-later`, see [LICENSE](LICENSE)). `ucsi_mock.c` is a Linux kernel module and is licensed under version 2 only (`GPL-2.0`, see [LICENSES/GPL-2.0](LICENSES/GPL-2.0)). Each file names its license in an SPDX identifier.
