@@ -5,7 +5,7 @@
 # Kernel command line:
 #
 #   ucsimod=PATH   ucsi_mock.ko built for the running kernel
-#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C)
+#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C,D)
 #
 # Suspend is `echo freeze > /sys/power/state` with pm_test=devices: the
 # freezer and the devices' .suspend/.resume run for real, then the
@@ -25,9 +25,15 @@
 #      the firmware is down; after resume, plug in the hub
 #   C  plug in the hub 0.3 s before suspend, so the ucsi_check_connection()
 #      partner task (1 s delay, on con->wq) is due while suspended
+#   D  the PPM is not ready: the first 20 GET_CAPABILITY commands report
+#      zero connectors (ucsi_mock cap_fail=20), so ucsi_init_work() retries
+#      every 100 ms for about 2 s; suspend after the first failure, while
+#      a retry is queued or running. After resume, wait 5 s for port0,
+#      then plug in the hub
 #
 # PASS: no firmware access while suspended, EVENT_PENDING clear at the
-# end, and the hub registered as partner with data role host.
+# end, port0 registered, and the hub registered as partner with data
+# role host.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -43,7 +49,7 @@ mount -t tmpfs tmpfs /mnt && mkdir /mnt/out
 mount -t 9p -o trans=virtio,version=9p2000.L,cache=none out /mnt/out
 
 out=/mnt/out
-scen=0,A,B,C
+scen=0,A,B,C,D
 for arg in $(cat /proc/cmdline); do
 	case "$arg" in
 	ucsimod=*) mod=${arg#ucsimod=} ;;
@@ -68,6 +74,30 @@ load() {
 	return 1
 }
 
+# load_retrying N: insmod with the first N GET_CAPABILITY commands failing;
+# return once ucsi_init_work() failed at least once and queued a retry
+load_retrying() {
+	insmod "$mod" cap_fail="$1" || return 1
+	for i in $(seq 100); do
+		if [ -e $D/status ] && [ "$(st cap_fails)" -ge 1 ] &&
+		   [ "$(st init_pending)" = 1 ]; then
+			return 0
+		fi
+		sleep 0.01
+	done
+	log "ucsi_init_work() did not fail and retry"
+	return 1
+}
+
+# wait_port0 SECONDS: wait for the connector to be registered
+wait_port0() {
+	for i in $(seq $(( $1 * 10 ))); do
+		[ -e /sys/class/typec/port0 ] && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
 unload() {
 	rmmod ucsi_mock
 }
@@ -83,7 +113,9 @@ verdict() {
 	local down=$(st down_accesses) ev=$(st event_pending)
 	[ "$down" = 0 ] || why="$why down_accesses=$down(last cmd $(st last_down_cmd))"
 	[ "$ev" = 0 ] || why="$why event_pending=$ev"
-	if [ ! -e /sys/class/typec/port0-partner ]; then
+	if [ ! -e /sys/class/typec/port0 ]; then
+		why="$why no-port0(init_retries=$(st init_retries),init_pending=$(st init_pending),cap_fails=$(st cap_fails))"
+	elif [ ! -e /sys/class/typec/port0-partner ]; then
 		why="$why no-port0-partner"
 	elif [ "$(role)" != host ]; then
 		why="$why data_role=$(role)"
@@ -95,7 +127,7 @@ verdict() {
 	else
 		r=PASS
 	fi
-	echo "RESULT $s $r | partner=$(st partner) role=$(role) notifies=$(st notifies) dropped=$(st notifies_dropped) conn_acks=$(st conn_acks) pending_before=$(st suspend_pending_before) pending_after=$(st suspend_pending_after)" |
+	echo "RESULT $s $r | partner=$(st partner) role=$(role) notifies=$(st notifies) dropped=$(st notifies_dropped) conn_acks=$(st conn_acks) pending_before=$(st suspend_pending_before) pending_after=$(st suspend_pending_after) init_retries_at_suspend=$(st init_retries_at_suspend) init_busy_before=$(st init_busy_before) init_pending_after=$(st init_pending_after)" |
 		tee -a $out/results > /dev/kmsg
 	cp $D/status $out/status.$s
 }
@@ -108,7 +140,10 @@ echo 3 > /sys/module/suspend/parameters/pm_test_delay
 for s in ${scen//,/ }; do
 	log "scenario $s"
 	armed_fail=
-	load || { echo "RESULT $s NOVERDICT (load failed)" >> $out/results; continue; }
+	case "$s" in
+	D) load_retrying 20 ;;
+	*) load ;;
+	esac || { echo "RESULT $s NOVERDICT (load failed)" >> $out/results; unload 2>/dev/null; continue; }
 	case "$s" in
 	0)
 		partner psu; sleep 1
@@ -133,6 +168,14 @@ for s in ${scen//,/ }; do
 	C)
 		partner hub; sleep 0.3
 		do_suspend; sleep 2
+		;;
+	D)
+		do_suspend
+		[ "$(st initialized_at_suspend)" = 0 ] ||
+			armed_fail="UCSI already initialized at ucsi_suspend()"
+		[ "$(st init_busy_before)" -gt 0 ] ||
+			armed_fail="${armed_fail:+$armed_fail, }init work neither pending nor running at ucsi_suspend()"
+		wait_port0 5 && { partner hub; sleep 2; }
 		;;
 	esac
 	verdict "$s"

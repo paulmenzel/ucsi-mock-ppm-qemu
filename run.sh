@@ -6,7 +6,7 @@
 # Usage: run.sh TARBALL [OUTDIR] [-- extra kernel parameters]
 #   TARBALL  out/{base,fix}.tar.zst from mxq-build.sh (`make tarzst-pkg`
 #            with ucsi_mock.ko built in-tree)
-# Environment: SCEN (default 0,A,B,C), SMP (default 2), TIMEOUT (default
+# Environment: SCEN (default 0,A,B,C,D), SMP (default 2), TIMEOUT (default
 # 120 s).
 #
 # The 9p devices sit behind PCIe root ports with No_Soft_Reset: otherwise
@@ -38,7 +38,7 @@ timeout ${TIMEOUT:-120} qemu-system-x86_64 -name ucsi-mock -enable-kvm -cpu host
 	-smp "${SMP:-2}" -m 1G -machine q35 -display none -no-reboot -nic none \
 	-serial "file:$out/console" \
 	-kernel "$kernel" \
-	-append "console=ttyS0,115200 root=root rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none ro init=$here/guest-init.sh ucsimod=$mod ucsiscen=${SCEN:-0,A,B,C} $*" \
+	-append "console=ttyS0,115200 root=root rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none ro init=$here/guest-init.sh ucsimod=$mod ucsiscen=${SCEN:-0,A,B,C,D} $*" \
 	-fsdev local,id=root,path=/,security_model=none,readonly=on,multidevs=remap \
 	-device pcie-root-port,id=rp1,bus=pcie.0,chassis=1 \
 	-device pcie-root-port,id=rp2,bus=pcie.0,chassis=2 \

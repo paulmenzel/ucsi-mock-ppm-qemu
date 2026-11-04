@@ -19,6 +19,11 @@
  * before ucsi_suspend() (a connector change queued when suspend starts);
  * "late" does the same after ucsi_suspend(), while the firmware is down
  * (a notification during device suspend).
+ *
+ * Module parameter cap_fail=N: the first N GET_CAPABILITY commands
+ * complete with zero connectors, so ucsi_init() fails with -ENODEV and
+ * ucsi_init_work() retries every 100 ms, like a PPM that is not ready yet
+ * during boot.
  */
 
 #include <linux/debugfs.h>
@@ -42,6 +47,10 @@ static char inject_partner[8] = "none";
 module_param_string(inject_partner, inject_partner, sizeof(inject_partner), 0644);
 MODULE_PARM_DESC(inject_partner, "partner set by inject: none, psu or hub");
 
+static unsigned int cap_fail;
+module_param(cap_fail, uint, 0444);
+MODULE_PARM_DESC(cap_fail, "number of GET_CAPABILITY commands that report zero connectors");
+
 struct ucsi_mock {
 	struct ucsi *ucsi;
 	struct dentry *dir;
@@ -52,6 +61,7 @@ struct ucsi_mock {
 	enum mock_partner partner;
 	u16 change;			/* unacknowledged connector change bits */
 	bool fw_down;
+	unsigned int cap_fail_left;	/* GET_CAPABILITY failures still to come */
 
 	unsigned int cmds;
 	unsigned int down_accesses;
@@ -62,6 +72,11 @@ struct ucsi_mock {
 	unsigned int status_reads;
 	int suspend_pending_before;	/* con->work pending before ucsi_suspend() */
 	int suspend_pending_after;
+	unsigned int cap_fails;		/* GET_CAPABILITY answered with 0 connectors */
+	int init_busy_before;		/* work_busy(ucsi->work) before ucsi_suspend() */
+	int init_pending_after;
+	int init_retries_at_suspend;	/* ucsi->work_count */
+	int initialized_at_suspend;	/* ucsi->connector set */
 };
 
 static struct platform_device *mock_pdev;
@@ -120,6 +135,11 @@ static u32 mock_exec(struct ucsi_mock *m, u64 command)
 	case UCSI_GET_CAPABILITY:
 		cap.attributes = UCSI_CAP_ATTR_TYPEC_CURRENT;
 		cap.num_connectors = 1;
+		if (m->cap_fail_left) {
+			m->cap_fail_left--;
+			m->cap_fails++;
+			cap.num_connectors = 0;
+		}
 		cap.bc_version = 0x0120;
 		cap.pd_version = 0x0300;
 		cap.typec_version = 0x0200;
@@ -297,6 +317,15 @@ static int mock_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "status_reads=%u\n", m->status_reads);
 	seq_printf(s, "suspend_pending_before=%d\n", m->suspend_pending_before);
 	seq_printf(s, "suspend_pending_after=%d\n", m->suspend_pending_after);
+	seq_printf(s, "initialized=%d\n", !!m->ucsi->connector);
+	seq_printf(s, "cap_fails=%u\n", m->cap_fails);
+	seq_printf(s, "cap_fail_left=%u\n", m->cap_fail_left);
+	seq_printf(s, "init_pending=%d\n", delayed_work_pending(&m->ucsi->work));
+	seq_printf(s, "init_retries=%d\n", m->ucsi->work_count);
+	seq_printf(s, "init_busy_before=%d\n", m->init_busy_before);
+	seq_printf(s, "init_pending_after=%d\n", m->init_pending_after);
+	seq_printf(s, "init_retries_at_suspend=%d\n", m->init_retries_at_suspend);
+	seq_printf(s, "initialized_at_suspend=%d\n", m->initialized_at_suspend);
 	spin_unlock(&m->lock);
 	return 0;
 }
@@ -322,10 +351,14 @@ static int mock_suspend(struct device *dev)
 	if (pending)
 		mock_set_partner(m, mock_inject_partner());
 	m->suspend_pending_before = con ? work_pending(&con->work) : -1;
+	m->init_busy_before = work_busy(&m->ucsi->work.work);
+	m->init_retries_at_suspend = m->ucsi->work_count;
+	m->initialized_at_suspend = !!con;
 
 	ret = ucsi_suspend(m->ucsi);
 
 	m->suspend_pending_after = con ? work_pending(&con->work) : -1;
+	m->init_pending_after = delayed_work_pending(&m->ucsi->work);
 	spin_lock(&m->lock);
 	m->fw_down = true;
 	spin_unlock(&m->lock);
@@ -337,6 +370,10 @@ static int mock_suspend(struct device *dev)
 		 pending ? "pending" : late ? "late" : "none",
 		 m->suspend_pending_before, m->suspend_pending_after,
 		 test_bit(EVENT_PENDING, &m->ucsi->flags));
+	if (!con)
+		dev_info(dev, "suspend: UCSI not initialized, init work busy %#x (1 pending, 2 running) before / pending %d after ucsi_suspend(), %d retries, %u GET_CAPABILITY failures left\n",
+			 m->init_busy_before, m->init_pending_after,
+			 m->init_retries_at_suspend, m->cap_fail_left);
 	return ret;
 }
 
@@ -347,9 +384,10 @@ static int mock_resume(struct device *dev)
 	spin_lock(&m->lock);
 	m->fw_down = false;
 	spin_unlock(&m->lock);
-	dev_info(dev, "resume: con->work pending %d, EVENT_PENDING %d\n",
+	dev_info(dev, "resume: con->work pending %d, EVENT_PENDING %d, initialized %d, init work pending %d\n",
 		 m->ucsi->connector ? work_pending(&m->ucsi->connector->work) : -1,
-		 test_bit(EVENT_PENDING, &m->ucsi->flags));
+		 test_bit(EVENT_PENDING, &m->ucsi->flags), !!m->ucsi->connector,
+		 delayed_work_pending(&m->ucsi->work));
 	return ucsi_resume(m->ucsi);
 }
 
@@ -365,6 +403,9 @@ static int mock_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	spin_lock_init(&m->lock);
 	m->suspend_pending_before = m->suspend_pending_after = -1;
+	m->init_busy_before = m->init_pending_after = -1;
+	m->init_retries_at_suspend = m->initialized_at_suspend = -1;
+	m->cap_fail_left = cap_fail;
 
 	m->ucsi = ucsi_create(&pdev->dev, &mock_ops);
 	if (IS_ERR(m->ucsi))
