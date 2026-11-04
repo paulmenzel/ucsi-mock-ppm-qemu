@@ -18,6 +18,8 @@ Build the kernel to test, and optionally a second one with a candidate fix appli
 
 This writes `out/base.tar.zst` (and `out/fix.tar.zst`), made with `make tarzst-pkg`, with `ucsi_mock.ko` built in-tree. `WORKDIR` (default `${TMPDIR:-/tmp}`) holds the sources and objects, about 3 GB. A tmpfs like `/dev/shm` makes the build faster. `OUT` and `JOBS` set the output directory and the number of make jobs.
 
+On an MXQ cluster (the batch system of the MPI for Molecular Genetics), `./build.sh --mxq ~/src/linux BASE [FIX]` submits the build as a job that blocks a whole node and builds in `/dev/shm`, and returns. The log goes to `OUT/build-DATE.log`. The node has to see the Linux tree, `OUT` and the harness under the same paths, so they cannot be on node-local storage. `MXQ_OPTS` replaces the default resource options `-m 956G -t 90m --processors=256`.
+
 Run the scenarios:
 
     ./run.sh out/base.tar.zst [OUTDIR] [-- extra kernel parameters]
