@@ -24,6 +24,12 @@
  * complete with zero connectors, so ucsi_init() fails with -ENODEV and
  * ucsi_init_work() retries every 100 ms, like a PPM that is not ready yet
  * during boot.
+ *
+ * Module parameter pdos=: the Power Data Objects GET_PDOS reports for
+ * the connector itself. "none" reports none and clears the USB PD
+ * attribute, "good" a vSafe5V Fixed Supply, and "broken" the single
+ * object 0x912c2aa8 a Dell XPS 13 9310 reports, which decodes as a
+ * Variable Supply of 38.9 V to 13.7 V.
  */
 
 #include <linux/debugfs.h>
@@ -50,6 +56,20 @@ MODULE_PARM_DESC(inject_partner, "partner set by inject: none, psu or hub");
 static unsigned int cap_fail;
 module_param(cap_fail, uint, 0444);
 MODULE_PARM_DESC(cap_fail, "number of GET_CAPABILITY commands that report zero connectors");
+
+static char pdos[8] = "good";
+module_param_string(pdos, pdos, sizeof(pdos), 0444);
+MODULE_PARM_DESC(pdos, "Power Data Objects of the connector: none, good or broken");
+
+/* Fixed Supply, 5 V, 3 A; and 9 V, 3 A */
+#define PDO_FIXED_5V_3A		0x0001912c
+#define PDO_FIXED_9V_3A		0x0002d12c
+/* The object a Dell XPS 13 9310 reports: Variable Supply, 38.9 V to 13.7 V */
+#define PDO_XPS_13_9310_SOURCE	0x912c2aa8
+
+static const u32 pdos_source_good[] = { PDO_FIXED_5V_3A };
+static const u32 pdos_source_broken[] = { PDO_XPS_13_9310_SOURCE };
+static const u32 pdos_sink[] = { PDO_FIXED_5V_3A, PDO_FIXED_9V_3A };
 
 struct ucsi_mock {
 	struct ucsi *ucsi;
@@ -114,6 +134,30 @@ static void mock_fill_status(struct ucsi_mock *m, u8 *buf)
 	}
 }
 
+/*
+ * The Power Data Objects of one GET_PDOS target, or NULL. Only the
+ * connector itself has any; there is no partner with a power contract.
+ */
+static const u32 *mock_pdos(bool partner, bool source, unsigned int *count)
+{
+	*count = 0;
+
+	if (partner || !strcmp(pdos, "none"))
+		return NULL;
+
+	if (source) {
+		if (!strcmp(pdos, "broken")) {
+			*count = ARRAY_SIZE(pdos_source_broken);
+			return pdos_source_broken;
+		}
+		*count = ARRAY_SIZE(pdos_source_good);
+		return pdos_source_good;
+	}
+
+	*count = ARRAY_SIZE(pdos_sink);
+	return pdos_sink;
+}
+
 /* Execute one command, called with m->lock held; returns the CCI. */
 static u32 mock_exec(struct ucsi_mock *m, u64 command)
 {
@@ -134,6 +178,10 @@ static u32 mock_exec(struct ucsi_mock *m, u64 command)
 		return UCSI_CCI_ACK_COMPLETE;
 	case UCSI_GET_CAPABILITY:
 		cap.attributes = UCSI_CAP_ATTR_TYPEC_CURRENT;
+		if (strcmp(pdos, "none")) {
+			cap.attributes |= UCSI_CAP_ATTR_USB_PD;
+			cap.features = UCSI_CAP_PDO_DETAILS;
+		}
 		cap.num_connectors = 1;
 		if (m->cap_fail_left) {
 			m->cap_fail_left--;
@@ -158,8 +206,25 @@ static u32 mock_exec(struct ucsi_mock *m, u64 command)
 		m->status_reads++;
 		len = 9;
 		break;
+	case UCSI_GET_PDOS: {
+		unsigned int offset = (command >> 24) & 0xff;
+		unsigned int num = ((command >> 32) & 0x3) + 1;
+		bool partner = command & UCSI_GET_PDOS_PARTNER_PDO(1);
+		bool source = command & UCSI_GET_PDOS_SRC_PDOS;
+		unsigned int count, i;
+		const u32 *list;
+
+		list = mock_pdos(partner, source, &count);
+		for (i = 0; list && i < num && offset + i < count; i++) {
+			u32 pdo = list[offset + i];
+
+			memcpy(m->msg_in + len, &pdo, sizeof(pdo));
+			len += sizeof(pdo);
+		}
+		break;
+	}
 	default:
-		/* SET_NOTIFICATION_ENABLE, GET_PDOS, ...: complete, no data */
+		/* SET_NOTIFICATION_ENABLE, ...: complete, no data */
 		break;
 	}
 
