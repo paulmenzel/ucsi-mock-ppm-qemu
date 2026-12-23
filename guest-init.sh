@@ -45,6 +45,9 @@
 # role host.
 # PASS (E): ucsi_unregister() returns within 8 s, before the thaw.
 # PASS (F): the suspend returns. If not, run.sh times out and reports FAIL.
+# If the init work is freezable, the freezer waits for ucsi_init() and aborts
+# the suspend after 20 s, before .suspend. The hang cannot happen then, so
+# that is a PASS, too.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -125,8 +128,9 @@ unload() {
 }
 
 do_suspend() {
-	chrt -f 50 sh -c 'echo freeze > /sys/power/state' ||
-		log "suspend failed ($?)"
+	chrt -f 50 sh -c 'echo freeze > /sys/power/state' && return 0
+	log "suspend failed ($?)"
+	return 1
 }
 
 # verdict SCENARIO: PASS/FAIL from the state now; NOVERDICT if not armed
@@ -225,9 +229,13 @@ for s in ${scen//,/ }; do
 	F)
 		# run.sh turns this into a FAIL if the VM does not come back
 		echo F > $out/hung; sync
-		do_suspend
+		suspended=1
+		do_suspend || suspended=0
 		rm $out/hung
-		if [ "$(st tasks_at_suspend)" = 1 ] && [ "$(st init_blocked)" = 2 ]; then
+		if [ $suspended = 0 ] && [ "$(st init_blocked)" = 1 ] &&
+		   dmesg | grep -q 'in-flight:.*ucsi_init_work'; then
+			r="PASS (suspend aborted, the freezer waited for ucsi_init())"
+		elif [ "$(st tasks_at_suspend)" = 1 ] && [ "$(st init_blocked)" = 2 ]; then
 			r=PASS
 		else
 			r="NOVERDICT (no partner task queued or ucsi_init() not failed in .suspend)"

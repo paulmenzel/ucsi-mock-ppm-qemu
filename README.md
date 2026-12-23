@@ -38,7 +38,7 @@ Run the scenarios:
 | E | The hub is plugged in 0.3 s before suspend, so a partner task is queued. `.suspend` calls `ucsi_unregister()` instead of `ucsi_suspend()`, while the workqueues are frozen |
 | F | A USB PD partner is connected when the driver loads, and the last command of `ucsi_init()` blocks until `.suspend`, then fails. So `ucsi_init()` unregisters the port while a partner task is queued and the workqueues are frozen, and `ucsi_suspend()` waits for it |
 
-0 to D pass if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`. E passes if `ucsi_unregister()` returns within 8 s, before the workqueues thaw. F passes if the suspend returns. If it does not, the VM hangs until `TIMEOUT`, and `run.sh` reports `FAIL`.
+0 to D pass if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`. E passes if `ucsi_unregister()` returns within 8 s, before the workqueues thaw. F passes if the suspend returns. If the init work is on a freezable workqueue, the freezer waits for `ucsi_init()` and aborts the suspend after 20 s, before `.suspend`. The hang cannot happen then, so that is also a `PASS`, and the result line says so. If the suspend does not return, the VM hangs until `TIMEOUT`, and `run.sh` reports `FAIL`.
 
 D needs a kernel that retries the init when the PPM is not ready (254261381538), and F one that sets `ucsi->connector` before it enables notifications (5b4b83c2ffe8). On v7.2, both report `NOVERDICT (load failed)`.
 
