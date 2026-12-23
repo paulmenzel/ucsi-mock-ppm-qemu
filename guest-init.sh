@@ -6,7 +6,7 @@
 # Kernel command line:
 #
 #   ucsimod=PATH   ucsi_mock.ko built for the running kernel
-#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C,D)
+#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C,D,E)
 #
 # Suspend is `echo freeze > /sys/power/state` with pm_test=devices: the
 # freezer and the devices' .suspend/.resume run for real, then the
@@ -31,10 +31,14 @@
 #      every 100 ms for about 0.5 s (it gives up after 10 retries);
 #      suspend after the first failure, while a retry is queued or
 #      running. After resume, wait 5 s for port0, then plug in the hub
+#   E  plug in the hub 0.3 s before suspend, so a partner task is queued on
+#      con->wq; .suspend calls ucsi_unregister() while the workqueues are
+#      frozen
 #
-# PASS: no firmware access while suspended, EVENT_PENDING clear at the
+# PASS (0 to D): no firmware access while suspended, EVENT_PENDING clear at the
 # end, port0 registered, and the hub registered as partner with data
 # role host.
+# PASS (E): ucsi_unregister() returns within 8 s, before the thaw.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -50,7 +54,7 @@ mount -t tmpfs tmpfs /mnt && mkdir /mnt/out
 mount -t 9p -o trans=virtio,version=9p2000.L,cache=none out /mnt/out
 
 out=/mnt/out
-scen=0,A,B,C,D
+scen=0,A,B,C,D,E
 for arg in $(cat /proc/cmdline); do
 	case "$arg" in
 	ucsimod=*) mod=${arg#ucsimod=} ;;
@@ -133,6 +137,12 @@ verdict() {
 	cp $D/status $out/status.$s
 }
 
+# result SCENARIO TEXT: record a result that does not come from verdict()
+result() {
+	echo "RESULT $1 $2" | tee -a $out/results > /dev/kmsg
+	cp $D/status $out/status.$1
+}
+
 log "kernel $(uname -r), scenarios $scen"
 echo devices > /sys/power/pm_test
 echo 3 > /sys/module/suspend/parameters/pm_test_delay
@@ -177,6 +187,22 @@ for s in ${scen//,/ }; do
 		[ "$(st init_busy_before)" -gt 0 ] ||
 			armed_fail="${armed_fail:+$armed_fail, }init work neither pending nor running at ucsi_suspend()"
 		wait_port0 5 && { partner hub; sleep 2; }
+		;;
+	E)
+		partner hub; sleep 0.3
+		echo unregister > $P/inject
+		do_suspend; sleep 2
+		ms=$(st unreg_ms)
+		if [ "$(st tasks_at_suspend)" != 1 ]; then
+			r="NOVERDICT (no partner task queued in .suspend)"
+		elif [ "$ms" -ge 0 ]; then
+			r=PASS
+		else
+			r="FAIL: ucsi_unregister() stuck for 8 s"
+		fi
+		result E "$r | unreg_ms=$ms"
+		unload
+		continue
 		;;
 	esac
 	verdict "$s"

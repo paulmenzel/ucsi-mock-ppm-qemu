@@ -18,7 +18,9 @@
  * .suspend: "pending" changes the partner to inject_partner= and notifies
  * before ucsi_suspend() (a connector change queued when suspend starts);
  * "late" does the same after ucsi_suspend(), while the firmware is down
- * (a notification during device suspend).
+ * (a notification during device suspend). "unregister" calls
+ * ucsi_unregister() from another task instead of ucsi_suspend(), as if the
+ * PPM went away during suspend, and waits up to 8 s for it.
  *
  * Module parameter cap_fail=N: the first N GET_CAPABILITY commands
  * complete with zero connectors, so ucsi_init() fails with -EAGAIN
@@ -33,6 +35,7 @@
  * Variable Supply of 38.9 V to 13.7 V.
  */
 
+#include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -48,7 +51,7 @@ static const char * const partner_names[] = { "none", "psu", "hub" };
 
 static char inject[16] = "none";
 module_param_string(inject, inject, sizeof(inject), 0644);
-MODULE_PARM_DESC(inject, "none, pending or late (one-shot, applied in .suspend)");
+MODULE_PARM_DESC(inject, "none, pending, late or unregister (one-shot, applied in .suspend)");
 
 static char inject_partner[8] = "none";
 module_param_string(inject_partner, inject_partner, sizeof(inject_partner), 0644);
@@ -75,6 +78,11 @@ static const u32 pdos_sink[] = { PDO_FIXED_5V_3A, PDO_FIXED_9V_3A };
 struct ucsi_mock {
 	struct ucsi *ucsi;
 	struct dentry *dir;
+	struct work_struct unreg_work;
+	struct completion unreg_done;
+	bool unregistered;		/* ucsi_unregister() started in .suspend */
+	int unreg_ms;			/* -1 not run, -2 stuck, else duration */
+	int tasks_at_suspend;		/* partner tasks queued in .suspend */
 	spinlock_t lock;		/* protects everything below */
 
 	u32 cci;			/* CCI of the last command */
@@ -366,7 +374,7 @@ static const struct file_operations mock_partner_fops = {
 static int mock_status_show(struct seq_file *s, void *unused)
 {
 	struct ucsi_mock *m = s->private;
-	struct ucsi_connector *con = m->ucsi->connector;
+	struct ucsi_connector *con = m->unregistered ? NULL : m->ucsi->connector;
 
 	spin_lock(&m->lock);
 	seq_printf(s, "partner=%s\n", partner_names[m->partner]);
@@ -383,7 +391,9 @@ static int mock_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "status_reads=%u\n", m->status_reads);
 	seq_printf(s, "suspend_pending_before=%d\n", m->suspend_pending_before);
 	seq_printf(s, "suspend_pending_after=%d\n", m->suspend_pending_after);
-	seq_printf(s, "initialized=%d\n", !!m->ucsi->connector);
+	seq_printf(s, "initialized=%d\n", !!con);
+	seq_printf(s, "tasks_at_suspend=%d\n", m->tasks_at_suspend);
+	seq_printf(s, "unreg_ms=%d\n", m->unreg_ms);
 	seq_printf(s, "cap_fails=%u\n", m->cap_fails);
 	seq_printf(s, "cap_fail_left=%u\n", m->cap_fail_left);
 	seq_printf(s, "init_pending=%d\n", delayed_work_pending(&m->ucsi->work));
@@ -404,15 +414,45 @@ static int mock_inject_partner(void)
 	return p < 0 ? PARTNER_NONE : p;
 }
 
+static void mock_unreg_work(struct work_struct *work)
+{
+	struct ucsi_mock *m = container_of(work, struct ucsi_mock, unreg_work);
+
+	ucsi_unregister(m->ucsi);
+	complete_all(&m->unreg_done);
+}
+
+/* If it is stuck, ucsi_unregister() finishes after the workqueues thaw. */
+static void mock_suspend_unregister(struct device *dev, struct ucsi_mock *m)
+{
+	ktime_t start = ktime_get();
+
+	m->unregistered = true;
+	queue_work(system_dfl_wq, &m->unreg_work);
+	if (wait_for_completion_timeout(&m->unreg_done, 8 * HZ))
+		m->unreg_ms = ktime_ms_delta(ktime_get(), start);
+	else
+		m->unreg_ms = -2;
+	dev_info(dev, "suspend: partner tasks queued %d, ucsi_unregister() took %d ms (-2: stuck for 8 s)\n",
+		 m->tasks_at_suspend, m->unreg_ms);
+}
+
 static int mock_suspend(struct device *dev)
 {
 	struct ucsi_mock *m = dev_get_drvdata(dev);
 	struct ucsi_connector *con = m->ucsi->connector;
 	bool pending = sysfs_streq(inject, "pending");
 	bool late = sysfs_streq(inject, "late");
+	bool unregister = sysfs_streq(inject, "unregister");
 	int ret;
 
 	strscpy(inject, "none");
+	m->tasks_at_suspend = con ? !list_empty(&con->partner_tasks) : -1;
+
+	if (unregister) {
+		mock_suspend_unregister(dev, m);
+		return 0;
+	}
 
 	if (pending)
 		mock_set_partner(m, mock_inject_partner());
@@ -447,6 +487,9 @@ static int mock_resume(struct device *dev)
 {
 	struct ucsi_mock *m = dev_get_drvdata(dev);
 
+	if (m->unregistered)
+		return 0;
+
 	spin_lock(&m->lock);
 	m->fw_down = false;
 	spin_unlock(&m->lock);
@@ -472,6 +515,9 @@ static int mock_probe(struct platform_device *pdev)
 	m->init_busy_before = m->init_pending_after = -1;
 	m->init_retries_at_suspend = m->initialized_at_suspend = -1;
 	m->cap_fail_left = cap_fail;
+	m->tasks_at_suspend = m->unreg_ms = -1;
+	INIT_WORK(&m->unreg_work, mock_unreg_work);
+	init_completion(&m->unreg_done);
 
 	m->ucsi = ucsi_create(&pdev->dev, &mock_ops);
 	if (IS_ERR(m->ucsi))
@@ -496,7 +542,9 @@ static void mock_remove(struct platform_device *pdev)
 	struct ucsi_mock *m = platform_get_drvdata(pdev);
 
 	debugfs_remove_recursive(m->dir);
-	ucsi_unregister(m->ucsi);
+	flush_work(&m->unreg_work);
+	if (!m->unregistered)
+		ucsi_unregister(m->ucsi);
 	ucsi_destroy(m->ucsi);
 }
 

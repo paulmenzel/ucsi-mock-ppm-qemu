@@ -24,7 +24,7 @@ Run the scenarios:
 
     ./run.sh out/base.tar.zst [OUTDIR] [-- extra kernel parameters]
 
-`QEMU`, `SCEN` (default `0,A,B,C,D`), `SMP` and `TIMEOUT` can be set in the environment. Each scenario prints one `RESULT` line. The exit status is 0 if all pass, 1 if any fails, and 2 otherwise. `OUTDIR` keeps the serial console log, `dmesg`, and the mock's state after each scenario (`status.<scenario>`).
+`QEMU`, `SCEN` (default `0,A,B,C,D,E`), `SMP` and `TIMEOUT` can be set in the environment. Each scenario prints one `RESULT` line. The exit status is 0 if all pass, 1 if any fails, and 2 otherwise. `OUTDIR` keeps the serial console log, `dmesg`, and the mock's state after each scenario (`status.<scenario>`).
 
 ## Scenarios
 
@@ -35,8 +35,9 @@ Run the scenarios:
 | B | A connector change is signalled after `ucsi_suspend()`, while the firmware is down. After resume, the hub is plugged in |
 | C | The hub is plugged in 0.3 s before suspend, so the `ucsi_check_connection()` partner task (1 s delay) is due while suspended |
 | D | The first 5 GET_CAPABILITY commands report zero connectors, so `ucsi_init_work()` retries (it gives up after 10 retries). The system suspends during the retries. After resume, `port0` must appear |
+| E | The hub is plugged in 0.3 s before suspend, so a partner task is queued. `.suspend` calls `ucsi_unregister()` instead of `ucsi_suspend()`, while the workqueues are frozen |
 
-A scenario passes if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`.
+0 to D pass if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`. E passes if `ucsi_unregister()` returns within 8 s, before the workqueues thaw.
 
 On Linux 05441d697f7f9 (v7.4-rc1-132), 0 passes and A to D fail:
 
@@ -60,6 +61,7 @@ debugfs, `/sys/kernel/debug/ucsi_mock/`:
 Module parameters:
 
 - `inject=pending|late` (one-shot, applied in `.suspend`): change the partner to `inject_partner=` and notify, before (`pending`) or after (`late`) `ucsi_suspend()`.
+- `inject=unregister` (one-shot, applied in `.suspend`): call `ucsi_unregister()` from another task instead of `ucsi_suspend()`, and wait up to 8 s for it.
 - `cap_fail=N`: the first N GET_CAPABILITY commands report zero connectors. With N above 10, `ucsi_init_work()` gives up before the PPM is ready.
 
 ## Pitfalls
