@@ -26,11 +26,11 @@
 #      the firmware is down; after resume, plug in the hub
 #   C  plug in the hub 0.3 s before suspend, so the ucsi_check_connection()
 #      partner task (1 s delay, on con->wq) is due while suspended
-#   D  the PPM is not ready: the first 20 GET_CAPABILITY commands report
-#      zero connectors (ucsi_mock cap_fail=20), so ucsi_init_work() retries
-#      every 100 ms for about 2 s; suspend after the first failure, while
-#      a retry is queued or running. After resume, wait 5 s for port0,
-#      then plug in the hub
+#   D  the PPM is not ready: the first 5 GET_CAPABILITY commands report
+#      zero connectors (ucsi_mock cap_fail=5), so ucsi_init_work() retries
+#      every 100 ms for about 0.5 s (it gives up after 10 retries);
+#      suspend after the first failure, while a retry is queued or
+#      running. After resume, wait 5 s for port0, then plug in the hub
 #
 # PASS: no firmware access while suspended, EVENT_PENDING clear at the
 # end, port0 registered, and the hub registered as partner with data
@@ -142,7 +142,7 @@ for s in ${scen//,/ }; do
 	log "scenario $s"
 	armed_fail=
 	case "$s" in
-	D) load_retrying 20 ;;
+	D) load_retrying 5 ;;
 	*) load ;;
 	esac || { echo "RESULT $s NOVERDICT (load failed)" >> $out/results; unload 2>/dev/null; continue; }
 	case "$s" in

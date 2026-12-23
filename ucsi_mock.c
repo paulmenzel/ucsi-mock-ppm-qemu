@@ -21,9 +21,10 @@
  * (a notification during device suspend).
  *
  * Module parameter cap_fail=N: the first N GET_CAPABILITY commands
- * complete with zero connectors, so ucsi_init() fails with -ENODEV and
- * ucsi_init_work() retries every 100 ms, like a PPM that is not ready yet
- * during boot.
+ * complete with zero connectors, so ucsi_init() fails with -EAGAIN
+ * (-ENODEV before Linux b8320a8b5650) and ucsi_init_work() retries every
+ * 100 ms, like a PPM that is not ready yet during boot. It gives up after
+ * 10 retries, so N has to be at most 10 for the init to succeed.
  *
  * Module parameter pdos=: the Power Data Objects GET_PDOS reports for
  * the connector itself. "none" reports none and clears the USB PD

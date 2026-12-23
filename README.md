@@ -34,7 +34,7 @@ Run the scenarios:
 | A | A connector change is queued in `.suspend` right before `ucsi_suspend()`. After resume, the hub is plugged in |
 | B | A connector change is signalled after `ucsi_suspend()`, while the firmware is down. After resume, the hub is plugged in |
 | C | The hub is plugged in 0.3 s before suspend, so the `ucsi_check_connection()` partner task (1 s delay) is due while suspended |
-| D | The first 20 GET_CAPABILITY commands report zero connectors, so `ucsi_init_work()` retries. The system suspends during the retries. After resume, `port0` must appear |
+| D | The first 5 GET_CAPABILITY commands report zero connectors, so `ucsi_init_work()` retries (it gives up after 10 retries). The system suspends during the retries. After resume, `port0` must appear |
 
 A scenario passes if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`.
 
@@ -60,7 +60,7 @@ debugfs, `/sys/kernel/debug/ucsi_mock/`:
 Module parameters:
 
 - `inject=pending|late` (one-shot, applied in `.suspend`): change the partner to `inject_partner=` and notify, before (`pending`) or after (`late`) `ucsi_suspend()`.
-- `cap_fail=N`: the first N GET_CAPABILITY commands report zero connectors.
+- `cap_fail=N`: the first N GET_CAPABILITY commands report zero connectors. With N above 10, `ucsi_init_work()` gives up before the PPM is ready.
 
 ## Pitfalls
 
