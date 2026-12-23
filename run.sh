@@ -45,12 +45,16 @@ tar -x -C "$out/kernel" -f "$tarball" || exit 2
 kernel=$(ls "$out"/kernel/boot/vmlinuz-* | head -1)
 mod=$(find "$out/kernel" -type f -name 'ucsi_mock.ko*' | head -1)
 [ -n "$kernel" ] && [ -n "$mod" ] || { echo "run.sh: no kernel or ucsi_mock.ko in $tarball"; exit 2; }
+# The guest mounts over /dev, /tmp and others, so OUTDIR may be hidden there.
+# The share is always visible.
+cp "$mod" "$out/share/" || exit 2
+mod=$(basename "$mod")
 
 timeout ${TIMEOUT:-120} "$QEMU" -name ucsi-mock -enable-kvm -cpu host \
 	-smp "${SMP:-2}" -m 1G -machine q35 -display none -no-reboot -nic none \
 	-serial "file:$out/console" \
 	-kernel "$kernel" \
-	-append "console=ttyS0,115200 root=root rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none ro init=$here/guest-init.sh ucsimod=$mod ucsiscen=${SCEN:-0,A,B,C,D} $*" \
+	-append "console=ttyS0,115200 root=root rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none ro init=$here/guest-init.sh ucsimod=/mnt/out/$mod ucsiscen=${SCEN:-0,A,B,C,D} $*" \
 	-fsdev local,id=root,path=/,security_model=none,readonly=on,multidevs=remap \
 	-device pcie-root-port,id=rp1,bus=pcie.0,chassis=1 \
 	-device pcie-root-port,id=rp2,bus=pcie.0,chassis=2 \
@@ -60,6 +64,7 @@ timeout ${TIMEOUT:-120} "$QEMU" -name ucsi-mock -enable-kvm -cpu host \
 	> "$out/qemu.log" 2>&1
 rc=$?
 [ $rc = 124 ] && echo "run.sh: VM timed out after ${TIMEOUT:-120} s"
+rm -f "$out/share/$mod"
 cp "$out"/share/* "$out"/ 2>/dev/null
 
 echo "run.sh: $(grep -a -m1 'Linux version' "$out/console" | sed 's/.*Linux version \([^ ]*\).*/\1/'), results in $out"
