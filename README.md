@@ -40,9 +40,18 @@ Run the scenarios:
 
 0 to D pass if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`. E passes if `ucsi_unregister()` returns within 8 s, before the workqueues thaw. F passes if the suspend returns. If it does not, the VM hangs until `TIMEOUT`, and `run.sh` reports `FAIL`.
 
-On Linux 05441d697f7f9 (v7.4-rc1-132), 0 passes and A to D fail:
+D needs a kernel that retries the init when the PPM is not ready (254261381538), and F one that sets `ucsi->connector` before it enables notifications (5b4b83c2ffe8). On v7.2, both report `NOVERDICT (load failed)`.
 
-    RESULT 0 PASS
+Results on next-20261221 (742bc5bf1c12), three runs each, and with two changes on top:
+
+| | 0 | A | B | C | D | E | F |
+|-|-|-|-|-|-|-|-|
+| next-20261221 | PASS | FAIL | FAIL | FAIL | FAIL | PASS | PASS |
+| only the workqueues made freezable | PASS | PASS | PASS | PASS | FAIL | FAIL | FAIL |
+| [series that also frees the canceled partner tasks](https://lore.kernel.org/all/cover.1798025836.git.tvlad744@gmail.com/) | PASS | PASS | PASS | PASS | FAIL | PASS | PASS |
+
+The failures on next-20261221:
+
     RESULT A FAIL: event_pending=1 no-port0-partner
     RESULT B FAIL: down_accesses=1(last cmd 0x10012)
     RESULT C FAIL: down_accesses=1(last cmd 0x10012)
@@ -51,6 +60,7 @@ On Linux 05441d697f7f9 (v7.4-rc1-132), 0 passes and A to D fail:
 - A: `ucsi_suspend()` cancels the pending connector work (since 7c4a234bd31a, "usb: typec: ucsi: cancel pending work on system suspend"). `EVENT_PENDING` stays set, so every later connector change is dropped.
 - B, C: connector work or `ucsi_poll_worker()` runs after `ucsi_suspend()` and accesses the firmware.
 - D: `ucsi_suspend()` cancels the init work, and `ucsi_resume()` does not requeue it while `ucsi->connector` is NULL.
+- E, F: with a freezable `con->wq`, `destroy_workqueue()` in `ucsi_unregister_port()` waits for queued partner tasks that a frozen workqueue does not run. In F, `ucsi_suspend()` waits for the init work in turn, so the suspend never returns.
 
 ## Mock interface
 
