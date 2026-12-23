@@ -6,7 +6,7 @@
 # Kernel command line:
 #
 #   ucsimod=PATH   ucsi_mock.ko built for the running kernel
-#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C,D,E)
+#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C,D,E,F)
 #
 # Suspend is `echo freeze > /sys/power/state` with pm_test=devices: the
 # freezer and the devices' .suspend/.resume run for real, then the
@@ -34,11 +34,17 @@
 #   E  plug in the hub 0.3 s before suspend, so a partner task is queued on
 #      con->wq; .suspend calls ucsi_unregister() while the workqueues are
 #      frozen
+#   F  a USB PD partner is connected at load, and the last command of
+#      ucsi_init() blocks until .suspend (ucsi_mock init_hang=1), then
+#      fails. ucsi_init() unregisters the port while a partner task is
+#      queued and the workqueues are frozen, and ucsi_suspend() waits for
+#      ucsi_init(). Keep it last: on failure, the VM hangs
 #
 # PASS (0 to D): no firmware access while suspended, EVENT_PENDING clear at the
 # end, port0 registered, and the hub registered as partner with data
 # role host.
 # PASS (E): ucsi_unregister() returns within 8 s, before the thaw.
+# PASS (F): the suspend returns. If not, run.sh times out and reports FAIL.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -54,7 +60,7 @@ mount -t tmpfs tmpfs /mnt && mkdir /mnt/out
 mount -t 9p -o trans=virtio,version=9p2000.L,cache=none out /mnt/out
 
 out=/mnt/out
-scen=0,A,B,C,D,E
+scen=0,A,B,C,D,E,F
 for arg in $(cat /proc/cmdline); do
 	case "$arg" in
 	ucsimod=*) mod=${arg#ucsimod=} ;;
@@ -100,6 +106,17 @@ wait_port0() {
 		[ -e /sys/class/typec/port0 ] && return 0
 		sleep 0.1
 	done
+	return 1
+}
+
+# load_init_hang: insmod, return once the last command of ucsi_init() blocks
+load_init_hang() {
+	insmod "$mod" init_hang=1 || return 1
+	for i in $(seq 50); do
+		[ "$(st init_blocked)" = 1 ] && return 0
+		sleep 0.1
+	done
+	log "ucsi_init() did not reach its last command"
 	return 1
 }
 
@@ -153,6 +170,7 @@ for s in ${scen//,/ }; do
 	armed_fail=
 	case "$s" in
 	D) load_retrying 5 ;;
+	F) load_init_hang ;;
 	*) load ;;
 	esac || { echo "RESULT $s NOVERDICT (load failed)" >> $out/results; unload 2>/dev/null; continue; }
 	case "$s" in
@@ -201,6 +219,20 @@ for s in ${scen//,/ }; do
 			r="FAIL: ucsi_unregister() stuck for 8 s"
 		fi
 		result E "$r | unreg_ms=$ms"
+		unload
+		continue
+		;;
+	F)
+		# run.sh turns this into a FAIL if the VM does not come back
+		echo F > $out/hung; sync
+		do_suspend
+		rm $out/hung
+		if [ "$(st tasks_at_suspend)" = 1 ] && [ "$(st init_blocked)" = 2 ]; then
+			r=PASS
+		else
+			r="NOVERDICT (no partner task queued or ucsi_init() not failed in .suspend)"
+		fi
+		result F "$r | tasks_at_suspend=$(st tasks_at_suspend) init_blocked=$(st init_blocked)"
 		unload
 		continue
 		;;

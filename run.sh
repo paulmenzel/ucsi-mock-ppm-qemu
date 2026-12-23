@@ -9,7 +9,7 @@
 #            with ucsi_mock.ko built in-tree)
 #   OUTDIR   default ${TMPDIR:-/tmp}/ucsi-mock-ppm-qemu/run-DATE
 # Environment: QEMU (default qemu-system-x86_64), SCEN (default
-# 0,A,B,C,D,E), SMP (default 2), TIMEOUT (default 120 s).
+# 0,A,B,C,D,E,F), SMP (default 2), TIMEOUT (default 120 s).
 #
 # The guest needs KVM, and it boots with the host's / as its read-only
 # root file system, so guest-init.sh runs with the host's bash, insmod,
@@ -54,7 +54,7 @@ timeout ${TIMEOUT:-120} "$QEMU" -name ucsi-mock -enable-kvm -cpu host \
 	-smp "${SMP:-2}" -m 1G -machine q35 -display none -no-reboot -nic none \
 	-serial "file:$out/console" \
 	-kernel "$kernel" \
-	-append "console=ttyS0,115200 root=root rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none ro init=$here/guest-init.sh ucsimod=/mnt/out/$mod ucsiscen=${SCEN:-0,A,B,C,D,E} $*" \
+	-append "console=ttyS0,115200 root=root rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none ro init=$here/guest-init.sh ucsimod=/mnt/out/$mod ucsiscen=${SCEN:-0,A,B,C,D,E,F} $*" \
 	-fsdev local,id=root,path=/,security_model=none,readonly=on,multidevs=remap \
 	-device pcie-root-port,id=rp1,bus=pcie.0,chassis=1 \
 	-device pcie-root-port,id=rp2,bus=pcie.0,chassis=2 \
@@ -66,6 +66,8 @@ rc=$?
 [ $rc = 124 ] && echo "run.sh: VM timed out after ${TIMEOUT:-120} s"
 rm -f "$out/share/$mod"
 cp "$out"/share/* "$out"/ 2>/dev/null
+[ $rc = 124 ] && [ -s "$out/hung" ] &&
+	echo "RESULT $(cat "$out/hung") FAIL: suspend did not return (VM hung)" >> "$out/results"
 
 echo "run.sh: $(grep -a -m1 'Linux version' "$out/console" | sed 's/.*Linux version \([^ ]*\).*/\1/'), results in $out"
 grep -a -E 'ucsi_mock|ucsi|WARNING|BUG|lockdep|possible .* deadlock|Freezing|blocked for more' "$out/console" |

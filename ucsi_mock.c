@@ -28,6 +28,11 @@
  * 100 ms, like a PPM that is not ready yet during boot. It gives up after
  * 10 retries, so N has to be at most 10 for the init to succeed.
  *
+ * Module parameter init_hang=1: start with a USB PD partner, and block the
+ * last command of ucsi_init(), SET_NOTIFICATION_ENABLE, until .suspend.
+ * There it fails, so ucsi_init() unregisters the ports while the partner
+ * tasks are queued and the workqueues are frozen.
+ *
  * Module parameter pdos=: the Power Data Objects GET_PDOS reports for
  * the connector itself. "none" reports none and clears the USB PD
  * attribute, "good" a vSafe5V Fixed Supply, and "broken" the single
@@ -46,8 +51,8 @@
 
 #include "ucsi.h"
 
-enum mock_partner { PARTNER_NONE, PARTNER_PSU, PARTNER_HUB };
-static const char * const partner_names[] = { "none", "psu", "hub" };
+enum mock_partner { PARTNER_NONE, PARTNER_PSU, PARTNER_HUB, PARTNER_PD };
+static const char * const partner_names[] = { "none", "psu", "hub", "pd" };
 
 static char inject[16] = "none";
 module_param_string(inject, inject, sizeof(inject), 0644);
@@ -55,11 +60,15 @@ MODULE_PARM_DESC(inject, "none, pending, late or unregister (one-shot, applied i
 
 static char inject_partner[8] = "none";
 module_param_string(inject_partner, inject_partner, sizeof(inject_partner), 0644);
-MODULE_PARM_DESC(inject_partner, "partner set by inject: none, psu or hub");
+MODULE_PARM_DESC(inject_partner, "partner set by inject: none, psu, hub or pd");
 
 static unsigned int cap_fail;
 module_param(cap_fail, uint, 0444);
 MODULE_PARM_DESC(cap_fail, "number of GET_CAPABILITY commands that report zero connectors");
+
+static bool init_hang;
+module_param(init_hang, bool, 0444);
+MODULE_PARM_DESC(init_hang, "block the last command of ucsi_init() until .suspend, then fail it");
 
 static char pdos[8] = "good";
 module_param_string(pdos, pdos, sizeof(pdos), 0444);
@@ -82,6 +91,8 @@ struct ucsi_mock {
 	struct completion unreg_done;
 	bool unregistered;		/* ucsi_unregister() started in .suspend */
 	int unreg_ms;			/* -1 not run, -2 stuck, else duration */
+	struct completion init_go;
+	int init_blocked;		/* init_hang: 1 waiting, 2 failed */
 	int tasks_at_suspend;		/* partner tasks queued in .suspend */
 	spinlock_t lock;		/* protects everything below */
 
@@ -131,6 +142,11 @@ static void mock_fill_status(struct ucsi_mock *m, u8 *buf)
 		set_bits(buf, 16, 3, UCSI_CONSTAT_PWR_OPMODE_TYPEC3_0);
 		set_bits(buf, 19, 1, 1);			/* connected */
 		set_bits(buf, 20, 1, 0);			/* we are sink */
+		set_bits(buf, 29, 3, UCSI_CONSTAT_PARTNER_TYPE_DFP);
+		break;
+	case PARTNER_PD:
+		set_bits(buf, 16, 3, UCSI_CONSTAT_PWR_OPMODE_PD);
+		set_bits(buf, 19, 1, 1);			/* connected */
 		set_bits(buf, 29, 3, UCSI_CONSTAT_PARTNER_TYPE_DFP);
 		break;
 	case PARTNER_HUB:
@@ -302,6 +318,22 @@ static int mock_sync_control(struct ucsi *ucsi, u64 command, u32 *cci,
 {
 	struct ucsi_mock *m = ucsi_get_drvdata(ucsi);
 
+	/* ucsi->connector is set right before the last command of ucsi_init() */
+	if (init_hang && !m->init_blocked && ucsi->connector &&
+	    UCSI_COMMAND(command) == UCSI_SET_NOTIFICATION_ENABLE) {
+		m->init_blocked = 1;
+		/*
+		 * Wait without ppm_lock. Otherwise, running partner tasks
+		 * block on it, the freezer gives up after 20 s, and .suspend
+		 * is never called.
+		 */
+		mutex_unlock(&ucsi->ppm_lock);
+		wait_for_completion(&m->init_go);
+		mutex_lock(&ucsi->ppm_lock);
+		m->init_blocked = 2;
+		return -EIO;
+	}
+
 	spin_lock(&m->lock);
 	if (mock_down(m, command)) {
 		spin_unlock(&m->lock);
@@ -393,6 +425,7 @@ static int mock_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "suspend_pending_after=%d\n", m->suspend_pending_after);
 	seq_printf(s, "initialized=%d\n", !!con);
 	seq_printf(s, "tasks_at_suspend=%d\n", m->tasks_at_suspend);
+	seq_printf(s, "init_blocked=%d\n", m->init_blocked);
 	seq_printf(s, "unreg_ms=%d\n", m->unreg_ms);
 	seq_printf(s, "cap_fails=%u\n", m->cap_fails);
 	seq_printf(s, "cap_fail_left=%u\n", m->cap_fail_left);
@@ -454,6 +487,16 @@ static int mock_suspend(struct device *dev)
 		return 0;
 	}
 
+	if (init_hang) {
+		dev_info(dev, "suspend: init_blocked %d, partner tasks queued %d, let ucsi_init() fail\n",
+			 m->init_blocked, m->tasks_at_suspend);
+		complete_all(&m->init_go);
+		ret = ucsi_suspend(m->ucsi);
+		dev_info(dev, "suspend: ucsi_suspend() returned, init_blocked %d\n",
+			 m->init_blocked);
+		return ret;
+	}
+
 	if (pending)
 		mock_set_partner(m, mock_inject_partner());
 	m->suspend_pending_before = con ? work_pending(&con->work) : -1;
@@ -487,7 +530,7 @@ static int mock_resume(struct device *dev)
 {
 	struct ucsi_mock *m = dev_get_drvdata(dev);
 
-	if (m->unregistered)
+	if (m->unregistered || init_hang)
 		return 0;
 
 	spin_lock(&m->lock);
@@ -518,6 +561,9 @@ static int mock_probe(struct platform_device *pdev)
 	m->tasks_at_suspend = m->unreg_ms = -1;
 	INIT_WORK(&m->unreg_work, mock_unreg_work);
 	init_completion(&m->unreg_done);
+	init_completion(&m->init_go);
+	if (init_hang)
+		m->partner = PARTNER_PD;
 
 	m->ucsi = ucsi_create(&pdev->dev, &mock_ops);
 	if (IS_ERR(m->ucsi))
@@ -542,6 +588,7 @@ static void mock_remove(struct platform_device *pdev)
 	struct ucsi_mock *m = platform_get_drvdata(pdev);
 
 	debugfs_remove_recursive(m->dir);
+	complete_all(&m->init_go);
 	flush_work(&m->unreg_work);
 	if (!m->unregistered)
 		ucsi_unregister(m->ucsi);
