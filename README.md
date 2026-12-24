@@ -24,7 +24,7 @@ Run the scenarios:
 
     ./run.sh out/base.tar.zst [OUTDIR] [-- extra kernel parameters]
 
-`QEMU`, `SCEN` (default `0,A,B,C,D,E,F`), `SMP` and `TIMEOUT` can be set in the environment. Each scenario prints one `RESULT` line. The exit status is 0 if all pass, 1 if any fails, and 2 otherwise. `OUTDIR` keeps the serial console log, `dmesg`, and the mock's state after each scenario (`status.<scenario>`).
+`QEMU`, `SCEN` (default `0,A,B,C,D,E,G,F`; F is last because it can hang the VM), `SMP` and `TIMEOUT` can be set in the environment. Each scenario prints one `RESULT` line. The exit status is 0 if all pass, 1 if any fails, and 2 otherwise. `OUTDIR` keeps the serial console log, `dmesg`, and the mock's state after each scenario (`status.<scenario>`).
 
 ## Scenarios
 
@@ -37,18 +37,19 @@ Run the scenarios:
 | D | The first 5 GET_CAPABILITY commands report zero connectors, so `ucsi_init_work()` retries (it gives up after 10 retries). The system suspends during the retries. After resume, `port0` must appear |
 | E | The hub is plugged in 0.3 s before suspend, so a partner task is queued. `.suspend` calls `ucsi_unregister()` instead of `ucsi_suspend()`, while the workqueues are frozen |
 | F | A USB PD partner is connected when the driver loads, and the last command of `ucsi_init()` blocks until `.suspend`, then fails. So `ucsi_init()` unregisters the port while a partner task is queued and the workqueues are frozen, and `ucsi_suspend()` waits for it |
+| G | A swap from a charger to the hub is queued in `.suspend` right before `ucsi_suspend()`. Nothing changes after resume |
 
-0 to D pass if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`. E passes if `ucsi_unregister()` returns within 8 s, before the workqueues thaw. F passes if the suspend returns. If the init work is on a freezable workqueue, the freezer waits for `ucsi_init()` and aborts the suspend after 20 s, before `.suspend`. The hang cannot happen then, so that is also a `PASS`, and the result line says so. If the suspend does not return, the VM hangs until `TIMEOUT`, and `run.sh` reports `FAIL`.
+0 to D and G pass if the firmware was not accessed while suspended, `EVENT_PENDING` is clear at the end, and the hub is registered as partner with data role host. If the race a scenario needs did not happen, it reports `NOVERDICT`. E passes if `ucsi_unregister()` returns within 8 s, before the workqueues thaw. F passes if the suspend returns. If the init work is on a freezable workqueue, the freezer waits for `ucsi_init()` and aborts the suspend after 20 s, before `.suspend`. The hang cannot happen then, so that is also a `PASS`, and the result line says so. If the suspend does not return, the VM hangs until `TIMEOUT`, and `run.sh` reports `FAIL`.
 
 D needs a kernel that retries the init when the PPM is not ready (254261381538), and F one that sets `ucsi->connector` before it enables notifications (5b4b83c2ffe8). On v7.2, both report `NOVERDICT (load failed)`.
 
 Results on next-20261221 (742bc5bf1c12), three runs each, and with two changes on top:
 
-| | 0 | A | B | C | D | E | F |
-|-|-|-|-|-|-|-|-|
-| next-20261221 | PASS | FAIL | FAIL | FAIL | FAIL | PASS | PASS |
-| only the workqueues made freezable | PASS | PASS | PASS | PASS | FAIL | FAIL | FAIL |
-| [series that also frees the canceled partner tasks](https://lore.kernel.org/all/cover.1798025836.git.tvlad744@gmail.com/) | PASS | PASS | PASS | PASS | FAIL | PASS | PASS |
+| | 0 | A | B | C | D | E | F | G |
+|-|-|-|-|-|-|-|-|-|
+| next-20261221 | PASS | FAIL | FAIL | FAIL | FAIL | PASS | PASS | FAIL |
+| only the workqueues made freezable | PASS | PASS | PASS | PASS | FAIL | FAIL | FAIL | PASS |
+| [series that also frees the canceled partner tasks](https://lore.kernel.org/all/cover.1798025836.git.tvlad744@gmail.com/) | PASS | PASS | PASS | PASS | FAIL | PASS | PASS | PASS |
 
 The failures on next-20261221:
 
@@ -56,11 +57,13 @@ The failures on next-20261221:
     RESULT B FAIL: down_accesses=1(last cmd 0x10012)
     RESULT C FAIL: down_accesses=1(last cmd 0x10012)
     RESULT D FAIL: no-port0(init_retries=1,init_pending=0,cap_fails=1)
+    RESULT G FAIL: event_pending=1 data_role=device
 
 - A: `ucsi_suspend()` cancels the pending connector work (since 7c4a234bd31a, "usb: typec: ucsi: cancel pending work on system suspend"). `EVENT_PENDING` stays set, so every later connector change is dropped.
 - B, C: connector work or `ucsi_poll_worker()` runs after `ucsi_suspend()` and accesses the firmware.
 - D: `ucsi_suspend()` cancels the init work, and `ucsi_resume()` does not requeue it while `ucsi->connector` is NULL.
 - E, F: with a freezable `con->wq`, `destroy_workqueue()` in `ucsi_unregister_port()` waits for queued partner tasks that a frozen workqueue does not run. In F, `ucsi_suspend()` waits for the init work in turn, so the suspend never returns.
+- G: as in A, the connector work is canceled. Clearing `EVENT_PENDING` for it is not enough: `ucsi_check_connection()` returns early if a partner was connected before and still is, so the data role stays device (`RESULT G FAIL: data_role=device`). The canceled change has to be handled after resume.
 
 ## Mock interface
 

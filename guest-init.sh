@@ -6,7 +6,7 @@
 # Kernel command line:
 #
 #   ucsimod=PATH   ucsi_mock.ko built for the running kernel
-#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C,D,E,F)
+#   ucsiscen=LIST  scenarios to run, comma separated (default 0,A,B,C,D,E,G,F)
 #
 # Suspend is `echo freeze > /sys/power/state` with pm_test=devices: the
 # freezer and the devices' .suspend/.resume run for real, then the
@@ -34,13 +34,17 @@
 #   E  plug in the hub 0.3 s before suspend, so a partner task is queued on
 #      con->wq; .suspend calls ucsi_unregister() while the workqueues are
 #      frozen
+#   G  a swap (psu -> hub) is queued in .suspend right before
+#      ucsi_suspend(), and nothing changes after resume. The partner is
+#      connected before and after, so ucsi_check_connection() does not
+#      notice the swap; only the connector change does
 #   F  a USB PD partner is connected at load, and the last command of
 #      ucsi_init() blocks until .suspend (ucsi_mock init_hang=1), then
 #      fails. ucsi_init() unregisters the port while a partner task is
 #      queued and the workqueues are frozen, and ucsi_suspend() waits for
 #      ucsi_init(). Keep it last: on failure, the VM hangs
 #
-# PASS (0 to D): no firmware access while suspended, EVENT_PENDING clear at the
+# PASS (0 to D, G): no firmware access while suspended, EVENT_PENDING clear at the
 # end, port0 registered, and the hub registered as partner with data
 # role host.
 # PASS (E): ucsi_unregister() returns within 8 s, before the thaw.
@@ -63,7 +67,7 @@ mount -t tmpfs tmpfs /mnt && mkdir /mnt/out
 mount -t 9p -o trans=virtio,version=9p2000.L,cache=none out /mnt/out
 
 out=/mnt/out
-scen=0,A,B,C,D,E,F
+scen=0,A,B,C,D,E,G,F
 for arg in $(cat /proc/cmdline); do
 	case "$arg" in
 	ucsimod=*) mod=${arg#ucsimod=} ;;
@@ -225,6 +229,14 @@ for s in ${scen//,/ }; do
 		result E "$r | unreg_ms=$ms"
 		unload
 		continue
+		;;
+	G)
+		partner psu; sleep 1
+		echo pending > $P/inject; echo hub > $P/inject_partner
+		do_suspend || armed_fail="suspend failed"
+		sleep 3
+		[ "$(st suspend_pending_before)" = 1 ] ||
+			armed_fail="${armed_fail:+$armed_fail, }con->work not pending before ucsi_suspend()"
 		;;
 	F)
 		# run.sh turns this into a FAIL if the VM does not come back
